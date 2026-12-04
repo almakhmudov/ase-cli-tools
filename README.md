@@ -1,6 +1,6 @@
 # ase-cli-tools
 
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24841725.svg)](https://doi.org/10.5281/zenodo.24841725)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24841724.svg)](https://doi.org/10.5281/zenodo.24841724)
 
 **An interactive command-line toolkit for building and running computational
 chemistry jobs with [ASE](https://wiki.fysik.dtu.dk/ase/).**
@@ -367,6 +367,9 @@ If you use ase-cli-tools, please cite the version you used; GitHub's "Cite this 
 button (from `CITATION.cff`) gives the reference. Version 0.1.0:
 
 > Makhmudov, A. (2026). ase-cli-tools (Version 0.1.0). Zenodo. https://doi.org/10.5281/zenodo.24841725
+
+In a paper, cite the version you used, as above. To refer to the project as a whole (all versions,
+always resolving to the latest), use the concept DOI https://doi.org/10.5281/zenodo.24841724.
 
 Please also cite ASE and the calculators and potentials your scripts use.
 
