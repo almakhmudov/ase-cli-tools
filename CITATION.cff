@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+type: software
+title: "ase-cli-tools"
+abstract: "An interactive command-line toolkit that writes self-contained, runnable ASE job scripts for molecular dynamics, single points and geometry optimisation with machine-learned potentials, ORCA and Quantum ESPRESSO."
+authors:
+  - family-names: Makhmudov
+    given-names: Albert
+version: 0.1.0
+date-released: 2026-12-04
+doi: 10.5281/zenodo.24841725
+license: MIT
+repository-code: "https://github.com/almakhmudov/ase-cli-tools"
+keywords:
+  - ASE
+  - molecular dynamics
+  - machine-learned potentials
+  - command-line tool
+  - computational chemistry

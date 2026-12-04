@@ -1,5 +1,7 @@
 # ase-cli-tools
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24841725.svg)](https://doi.org/10.5281/zenodo.24841725)
+
 **An interactive command-line toolkit for building and running computational
 chemistry jobs with [ASE](https://wiki.fysik.dtu.dk/ase/).**
 
@@ -358,6 +360,15 @@ ase-cli-tools
 
 Biasing is an **option on a job** (`--plumed`), not a job of its own — so it
 applies uniformly to any ensemble as they are added.
+
+## How to cite
+
+If you use ase-cli-tools, please cite the version you used; GitHub's "Cite this repository"
+button (from `CITATION.cff`) gives the reference. Version 0.1.0:
+
+> Makhmudov, A. (2026). ase-cli-tools (Version 0.1.0). Zenodo. https://doi.org/10.5281/zenodo.24841725
+
+Please also cite ASE and the calculators and potentials your scripts use.
 
 ## Roadmap
 
