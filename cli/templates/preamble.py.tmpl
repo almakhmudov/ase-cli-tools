@@ -79,6 +79,24 @@ if not restart:
               f"frame (fresh velocities will be drawn).", flush=True)
     except (StopIteration, IndexError):
         pass
+
+# A restart frame written by this tool (--restart-frame) carries the absolute
+# MD step and the thermostat's random-number state: the run continues the step
+# count (and the PLUMED step), and outputs that would clash with the earlier run
+# get new names. Those keys are taken off the live atoms (calculators compare
+# atoms.info between calls) and constraints are set again from the options.
+start_step = 0
+tool_restart = False
+restart_rng_state = None
+if restart and atoms.info.get("acli_restart"):
+    tool_restart = True
+    start_step = int(atoms.info["step"])
+    restart_rng_state = atoms.info.get("rng_state")
+    print(f"Restart frame: step {start_step} "
+          f"(t = {float(atoms.info.get('time_fs', 0.0)):.2f} fs), written with "
+          f"seed {atoms.info.get('seed')}.", flush=True)
+    atoms.info = {}
+    atoms.set_constraint()
 if CELL is not None:
     atoms.set_cell(CELL)
 atoms.set_pbc(PBC)

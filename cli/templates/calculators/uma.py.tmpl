@@ -3,5 +3,54 @@
 from fairchem.core import FAIRChemCalculator
 from fairchem.core.units.mlip_unit import load_predict_unit
 $CHARGE_SPIN
-predictor = load_predict_unit(CHECKPOINT, device=device)
+
+def _cuda_usable():
+    """(True, '') when torch can allocate on a CUDA device, else (False, why)."""
+    try:
+        import torch
+    except Exception as exc:                     # no torch, or a broken one
+        return False, f"torch cannot be imported ({exc})"
+    if not torch.cuda.is_available():
+        return False, "torch.cuda.is_available() is False"
+    try:
+        torch.zeros(1, device="cuda").sum().item()
+    except Exception as exc:
+        return False, f"a test allocation on the GPU failed ({exc})"
+    return True, ""
+
+
+# Device policy: a CUDA run must never fall back to the CPU silently.
+if str(device).startswith("cuda"):
+    _ok, _why = _cuda_usable()
+    if not _ok:
+        raise SystemExit(f"Device {device!r} requested but CUDA is not usable: "
+                         f"{_why}. Refusing to run on the CPU.")
+elif DEVICE == "auto":
+    print("WARNING: " + "=" * 68 + "\n"
+          "WARNING: DEVICE='auto' found no usable GPU; UMA will run on the CPU\n"
+          "WARNING: (much slower). Use --device cuda to make this an error.\n"
+          "WARNING: " + "=" * 68, flush=True)
+
+_predict_kwargs = {"device": device}
+if INFERENCE_SETTINGS is not None:
+    _predict_kwargs["inference_settings"] = INFERENCE_SETTINGS
+predictor = load_predict_unit(CHECKPOINT, **_predict_kwargs)
 base_calc = FAIRChemCalculator(predictor, task_name=TASK_NAME)
+
+# One evaluation of the bare model, so FairChem settles on the mode it runs
+# (it may fall back, e.g. from Nitro to multigpu, with a warning of its own).
+# The result is cached by the calculator; no MD or PLUMED step is taken.
+base_calc.get_potential_energy(atoms)
+_settings = getattr(predictor, "inference_settings", None)
+try:
+    from fairchem.core.units.mlip_unit.api.inference import (
+        describe_inference_settings,
+    )
+    _mode = describe_inference_settings(_settings)
+except Exception:                                # older FairChem
+    _mode = repr(_settings)
+_requested = (INFERENCE_SETTINGS if INFERENCE_SETTINGS is not None
+              else "FairChem default")
+print(f"[uma] inference settings requested: {_requested}; in use: {_mode} "
+      f"(nitro={getattr(_settings, 'nitro', None)}); device: {device}",
+      flush=True)

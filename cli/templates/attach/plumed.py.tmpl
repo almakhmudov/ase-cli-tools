@@ -1,33 +1,50 @@
 
-# --- attach calculator (PLUMED bias on top of the MLIP) ---------------------
+# --- attach calculator (PLUMED bias on top of the base calculator) -----------
+$PLUMED_TOOLS
+
 from ase.calculators.plumed import Plumed
 
-
-def _plumed_output_files(lines):
-    """Filenames referenced by FILE=... in the PLUMED input (order-preserving)."""
-    files = []
-    for line in lines:
-        for tok in line.split():
-            if tok.upper().startswith("FILE="):
-                name = tok.split("=", 1)[1].strip()
-                if name and name not in files:
-                    files.append(name)
-    return files
-
-
-# On a biased restart the previous PLUMED output files must be present: a
-# metadynamics restart reads HILLS to rebuild the bias. Abort early if missing.
-if restart:
-    _referenced = _plumed_output_files(PLUMED_INPUT) or ["HILLS", "COLVAR"]
-    _missing = [f for f in _referenced if not os.path.isfile(f)]
-    if _missing:
+# The input embedded above (PLUMED_INPUT, one action per line) is what runs. If
+# its source file is in the working directory and has changed since the script
+# was generated, stop rather than run an input that differs from the file.
+if PLUMED_SOURCE and os.path.isfile(PLUMED_SOURCE):
+    _md5_now = file_md5(PLUMED_SOURCE)
+    if _md5_now != PLUMED_MD5:
         raise SystemExit(
-            "Biased restart aborted: required PLUMED file(s) not found in the "
-            "working directory: " + ", ".join(_missing) + ". A metadynamics "
-            "restart needs the previous HILLS (and COLVAR) files. Run from the "
-            "original directory, or copy them here.")
-    print(f"Biased restart: found PLUMED file(s) {', '.join(_referenced)}.",
-          flush=True)
+            f"PLUMED input {PLUMED_SOURCE} has md5 {_md5_now}, but the copy "
+            f"embedded in this script was made from md5 {PLUMED_MD5}. "
+            "Regenerate the script from the current file (or restore the file).")
+    print(f"PLUMED input: embedded copy of {PLUMED_SOURCE} (md5 {PLUMED_MD5}; "
+          "the file here is unchanged).", flush=True)
+else:
+    print(f"PLUMED input: embedded copy of {PLUMED_SOURCE} (md5 {PLUMED_MD5}; "
+          "the file is not in the working directory).", flush=True)
+
+# PLUMED's step: 0 on a fresh run; on a restart the step of the restart frame
+# (or PREV_STEPS for a restart from another kind of file). Before PLUMED starts,
+# the bias files are checked against that step: METAD's hills file must hold no
+# hill after it, and an OPES state file must have been written at it.
+plumed_step = 0
+if restart:
+    if tool_restart:
+        if PREV_STEPS is not None and PREV_STEPS != start_step:
+            raise SystemExit(f"PREV_STEPS={PREV_STEPS} differs from the step of "
+                             f"the restart frame ({start_step}); leave "
+                             "PREV_STEPS unset for a restart frame.")
+        plumed_step = start_step
+        PLUMED_LOG = per_run_name(PLUMED_LOG, start_step)
+    else:
+        plumed_step = PREV_STEPS
+    _messages = check_bias_restart(PLUMED_INPUT, plumed_step, TIMESTEP)
+    for _level, _msg in _messages:
+        print(f"[plumed restart] {_level.upper()}: {_msg}", flush=True)
+    if any(_level == "error" for _level, _ in _messages):
+        raise SystemExit("Biased restart aborted (see the messages above); "
+                         "no file was changed.")
+    if plumed_step is None:
+        print("WARNING: biased restart without a previous step count; PLUMED's "
+              "step starts at 0, so the bias time is not continuous with the "
+              "previous run.", flush=True)
 
 atoms.calc = Plumed(
     calc=base_calc,
@@ -38,11 +55,7 @@ atoms.calc = Plumed(
     log=PLUMED_LOG,
     restart=restart,
 )
-if restart:
-    if PREV_STEPS is not None:
-        atoms.calc.istep = PREV_STEPS
-        print(f"Restart: PLUMED istep set to {PREV_STEPS}.", flush=True)
-    else:
-        print("WARNING: biased restart without a previous step count; PLUMED "
-              "istep stays 0, so metadynamics time will not be continuous with "
-              "the previous run.", flush=True)
+if plumed_step:
+    atoms.calc.istep = plumed_step
+print(f"PLUMED: restart={restart}, first step {plumed_step or 0}, log "
+      f"{PLUMED_LOG}.", flush=True)

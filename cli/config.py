@@ -39,7 +39,18 @@ class JobConfig:
     precision: Optional[str] = None
     dispersion: bool = False         # MACE-MP only: D3 dispersion correction
     external_field: Optional[str] = None  # MACE-POLAR: "Ex Ey Ez" (optional)
+    # "auto" picks CUDA when torch sees a GPU, else the CPU (UMA prints a
+    # warning then); "cuda" makes UMA refuse to start without a usable GPU.
     device: str = "auto"
+    # UMA only: FairChem inference settings by name (e.g. "default", "nitro",
+    # "multigpu", "high-precision", "batch", "traineval" in fairchem-core
+    # 2.26.0). None -> the argument is not passed, so FairChem's default runs.
+    inference_settings: Optional[str] = None
+
+    # Lennard-Jones test calculator (ASE; argon-like defaults, eV and Angstrom).
+    lj_sigma: float = 3.405
+    lj_epsilon: float = 0.0103
+    lj_rc: float = 8.5
 
     # External QM codes (ORCA, Quantum ESPRESSO) run as a subprocess. ``command``
     # is the executable, optionally with a launcher prefix (e.g. "mpiexec -n 16
@@ -98,12 +109,34 @@ class JobConfig:
     plumed_log: str = "plumed.log"
     prev_steps: Optional[int] = None
 
+    # Atom groups (MD; 0-based ASE indices, ranges "a-b", or a file of them).
+    # freeze: held fixed with ASE FixAtoms. thermalize: fresh Maxwell-Boltzmann
+    # momenta at the start of the run (e.g. the release of a frozen group), with
+    # the group's net momentum removed.
+    freeze: Optional[str] = None
+    freeze_file: Optional[str] = None
+    thermalize: Optional[str] = None
+    thermalize_file: Optional[str] = None
+
     # Output (MD)
     traj: str = "equil"
     traj_format: str = "traj"
     wrap: bool = False
     log: str = "equil.log"
     last_frame: str = "last_frame.xyz"
+    log_interval: Optional[int] = None   # None -> traj_interval
+    # Lean trajectory: positions, cell and step only, every lean_interval steps.
+    lean_traj: Optional[str] = None
+    lean_interval: int = 50
+    # Restart frame: positions, momenta, step and the thermostat RNG state, one
+    # frame replaced atomically every restart_interval steps and at the end.
+    restart_frame: Optional[str] = None
+    restart_interval: int = 2000
+    # Event monitor: definitions file (see md_tools.parse_events_text), checked
+    # every event_stride steps; the last event_window steps are kept in memory.
+    events: Optional[str] = None
+    event_stride: int = 5
+    event_window: int = 2000
 
     # Output (single-point): results written as extended-xyz with a
     # SinglePointCalculator holding the requested properties. sp_forces adds

@@ -106,6 +106,9 @@ def _check_calc(cfg: NVTConfig):
         typer.secho("Note: --charge/--multiplicity are only used by ORCA, Quantum "
                     "ESPRESSO, UMA's 'omol' task, MACE-POLAR and Orb-v3-omol; "
                     "ignoring them here.", fg=typer.colors.YELLOW)
+    if cfg.inference_settings and "INFERENCE_SETTINGS" not in comp["params"]:
+        typer.secho("Note: --inference-settings applies only to UMA; ignoring "
+                    "it here.", fg=typer.colors.YELLOW)
     if cfg.external_field and "EXTERNAL_FIELD" not in comp["params"]:
         typer.secho("Note: --external-field applies only to MACE-POLAR; "
                     "ignoring it here.", fg=typer.colors.YELLOW)
@@ -186,7 +189,13 @@ def _emit_nvt(cfg: NVTConfig, output: str, to_stdout: bool, run: bool) -> None:
             typer.secho("Note: --tdamp applies only to the Nose-Hoover "
                         "thermostat; ignoring it here.", fg=typer.colors.YELLOW)
 
-    text = generate.generate_md_script(cfg, script_name=output)
+    try:
+        _, warnings = generate.md_features(cfg)
+        for message in warnings:
+            typer.secho(f"Note: {message}.", fg=typer.colors.YELLOW, err=True)
+        text = generate.generate_md_script(cfg, script_name=output)
+    except generate.GenerationError as exc:
+        raise typer.BadParameter(str(exc))
     if to_stdout:
         typer.echo(text)
         return
@@ -300,8 +309,61 @@ def md_run(
                                           help="Restart from last frame (positions + velocities)."),
     plumed: Optional[str] = typer.Option(None, "--plumed", "-p",
                                          help="PLUMED input file. If given, the job is biased "
-                                              "(metadynamics, walls, ...)."),
-    prev_steps: Optional[int] = typer.Option(None, help="Biased restart: previous step count."),
+                                              "(metadynamics, walls, ...). It is read now and "
+                                              "embedded one action per line, with its md5."),
+    prev_steps: Optional[int] = typer.Option(
+        None, help="Biased restart from a file that is not a restart frame: "
+                   "the previous step count (a restart frame carries it)."),
+    device: str = typer.Option(
+        "auto", "--device",
+        help="Device for MLIP backends: auto | cuda | cpu. UMA with 'cuda' "
+             "refuses to run without a usable GPU; 'auto' warns on the CPU."),
+    inference_settings: Optional[str] = typer.Option(
+        None, "--inference-settings",
+        help="UMA only: FairChem inference settings by name (fairchem-core "
+             "2.26.0: default (= nitro), nitro, multigpu, high-precision, "
+             "batch, traineval). Omit for FairChem's default."),
+    freeze: Optional[str] = typer.Option(
+        None, "--freeze",
+        help="Atoms held fixed (ASE FixAtoms): 0-based indices and ranges, "
+             "e.g. '0-19,25'."),
+    freeze_file: Optional[str] = typer.Option(
+        None, "--freeze-file", help="File with the atoms to freeze (as --freeze; "
+                                    "'#' comments)."),
+    thermalize: Optional[str] = typer.Option(
+        None, "--thermalize",
+        help="Atoms that get fresh Maxwell-Boltzmann momenta at the start (e.g. "
+             "a frozen group released on a restart); their net momentum is "
+             "removed. 0-based indices and ranges."),
+    thermalize_file: Optional[str] = typer.Option(
+        None, "--thermalize-file", help="File with the atoms to thermalize."),
+    lean_traj: Optional[str] = typer.Option(
+        None, "--lean-traj",
+        help="Lean trajectory file (.traj): positions, cell and step only."),
+    lean_interval: int = typer.Option(50, "--lean-interval",
+                                      help="Steps between lean frames."),
+    restart_frame: Optional[str] = typer.Option(
+        None, "--restart-frame",
+        help="Restart frame file (.traj): positions, momenta, step and the "
+             "thermostat RNG state, replaced atomically; restart with "
+             "--restart <this file>."),
+    restart_interval: int = typer.Option(
+        2000, "--restart-interval",
+        help="Steps between restart frames (one is also written at the end)."),
+    log_interval: Optional[int] = typer.Option(
+        None, "--log-interval",
+        help="Steps between log lines (default: --traj-interval)."),
+    events: Optional[str] = typer.Option(
+        None, "--events",
+        help="Event definitions file: lines 'name d i j <|> thr n' or 'name dd "
+             "i j k l <|> thr n' (0-based atoms, Angstrom, n consecutive "
+             "checks)."),
+    event_stride: int = typer.Option(5, "--event-stride",
+                                     help="Steps between event checks (and "
+                                          "frames kept for an event)."),
+    event_window: int = typer.Option(2000, "--event-window",
+                                     help="Steps kept in memory and written "
+                                          "when an event fires."),
     cell: Optional[str] = typer.Option(None, help='Cell, e.g. "20 20 20".'),
     pbc: str = typer.Option("true", help="Periodicity (true/false or 'T T F')."),
     charge: int = typer.Option(0, help="Total charge."),
@@ -311,7 +373,8 @@ def md_run(
     nsteps: int = typer.Option(10000, "--nsteps", "-n"),
     seed: int = typer.Option(42, "--seed",
                              help="RNG seed for the initial Maxwell-Boltzmann "
-                                  "velocities (for reproducibility)."),
+                                  "velocities and the CSVR/Langevin thermostat "
+                                  "noise (for reproducibility)."),
     thermostat: Optional[str] = typer.Option(
         None, "--thermostat",
         help=f"NVT thermostat: {_THERMOSTATS} (default nose_hoover). Not used "
@@ -330,7 +393,8 @@ def md_run(
         None, "--taut",
         help="CSVR (Bussi) coupling time in fs. Omit = auto (100*timestep, "
              "min 20 fs)."),
-    traj_interval: int = typer.Option(10, help="Record every N steps."),
+    traj_interval: int = typer.Option(10, help="Record every N steps (full "
+                                       "trajectory; 0 switches it off)."),
     traj_format: str = typer.Option("traj", help="traj | xyz."),
     wrap: bool = typer.Option(False, help="Also wrap the trajectory at the end."),
     output: Optional[str] = typer.Option(None, "--output", "-o",
@@ -359,6 +423,13 @@ def md_run(
         tdamp=tdamp, tchain=tchain, tloop=tloop, friction=friction, taut=taut,
         traj_interval=traj_interval, traj_format=traj_format, wrap=wrap,
         plumed=plumed, prev_steps=prev_steps,
+        device=device, inference_settings=inference_settings,
+        freeze=freeze, freeze_file=freeze_file,
+        thermalize=thermalize, thermalize_file=thermalize_file,
+        lean_traj=lean_traj, lean_interval=lean_interval,
+        restart_frame=restart_frame, restart_interval=restart_interval,
+        log_interval=log_interval, events=events,
+        event_stride=event_stride, event_window=event_window,
     )
     _emit_nvt(cfg, output or f"run_{job}.py", stdout, run)
 
@@ -412,7 +483,13 @@ def sp_run(
     pbc: str = typer.Option("true", help="Periodicity (true/false or 'T T F')."),
     charge: int = typer.Option(0, help="Total charge."),
     multiplicity: int = typer.Option(1, help="Spin multiplicity (2S+1)."),
-    device: str = typer.Option("auto", help="Device for MLIP backends."),
+    device: str = typer.Option("auto", help="Device for MLIP backends "
+                               "(auto | cuda | cpu; UMA with 'cuda' refuses "
+                               "the CPU)."),
+    inference_settings: Optional[str] = typer.Option(
+        None, "--inference-settings",
+        help="UMA only: FairChem inference settings by name; omit for "
+             "FairChem's default."),
     forces: str = typer.Option(
         "True", "--forces",
         help="Compute forces, and stress if periodic (True | False). False is a "
@@ -438,6 +515,7 @@ def sp_run(
         ecutwfc=ecutwfc, ecutrho=ecutrho, kpts=kpts, input_data=_input_data,
         structure=structure, cell=cell, pbc=pbc,
         charge=charge, multiplicity=multiplicity, device=device,
+        inference_settings=inference_settings,
         sp_forces=_parse_bool(forces, "--forces"), sp_output=sp_output,
     )
     _emit_sp(cfg, output or "run_sp.py", stdout, run)
@@ -491,7 +569,13 @@ def relax_run(
     pbc: str = typer.Option("true", help="Periodicity (true/false or 'T T F')."),
     charge: int = typer.Option(0, help="Total charge."),
     multiplicity: int = typer.Option(1, help="Spin multiplicity (2S+1)."),
-    device: str = typer.Option("auto", help="Device for MLIP backends."),
+    device: str = typer.Option("auto", help="Device for MLIP backends "
+                               "(auto | cuda | cpu; UMA with 'cuda' refuses "
+                               "the CPU)."),
+    inference_settings: Optional[str] = typer.Option(
+        None, "--inference-settings",
+        help="UMA only: FairChem inference settings by name; omit for "
+             "FairChem's default."),
     optimizer: Optional[str] = typer.Option(
         None, "--optimizer", "-a",
         help=f"Algorithm: {_OPTIMIZERS} (default bfgs)."),
@@ -519,6 +603,7 @@ def relax_run(
         ecutwfc=ecutwfc, ecutrho=ecutrho, kpts=kpts, input_data=_input_data,
         structure=structure, cell=cell, pbc=pbc,
         charge=charge, multiplicity=multiplicity, device=device,
+        inference_settings=inference_settings,
         optimizer=optimizer, fmax=fmax, nsteps=nsteps,
         traj="opt", log="opt.log", last_frame="optimized.xyz",
     )

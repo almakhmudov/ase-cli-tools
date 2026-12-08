@@ -11,14 +11,22 @@ from __future__ import annotations
 
 import os
 import stat
+import subprocess
+import textwrap
 from datetime import date
 from string import Template
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from . import __version__, registry
 from .config import NVTConfig, WrapConfig
+from .runtime import md_tools, plumed_tools
 
-_TDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates")
+_PKG = os.path.dirname(os.path.abspath(__file__))
+_TDIR = os.path.join(_PKG, "templates")
+
+
+class GenerationError(ValueError):
+    """The requested job cannot be generated (bad option or input file)."""
 
 
 # --------------------------------------------------------------------------- #
@@ -55,15 +63,146 @@ def _parse_vec(value: Optional[str]):
     return [float(x) for x in value.replace(",", " ").split()]
 
 
-def _read_plumed_lines(path: str) -> List[str]:
-    """Read a PLUMED input, stripping comments and blank lines."""
-    lines = []
-    with open(path) as fh:
-        for raw in fh:
-            line = raw.split("#", 1)[0].rstrip()
-            if line.strip():
-                lines.append(line)
-    return lines
+def _read_plumed(path: str) -> Tuple[List[str], str]:
+    """Read a PLUMED input file into one action per line (comments dropped,
+    '...' continuation blocks joined) and return it with the file's md5."""
+    try:
+        with open(path) as fh:
+            text = fh.read()
+    except OSError as exc:
+        raise GenerationError(f"cannot read the PLUMED input {path!r}: {exc}")
+    try:
+        actions = plumed_tools.plumed_actions_from_text(text)
+    except plumed_tools.PlumedInputError as exc:
+        raise GenerationError(f"PLUMED input {path}: {exc}")
+    if not actions:
+        raise GenerationError(f"PLUMED input {path} holds no action")
+    return actions, plumed_tools.file_md5(path)
+
+
+def _runtime_source(module) -> str:
+    """The source text of a run-time helper module, to embed in a script."""
+    with open(module.__file__) as fh:
+        return fh.read().rstrip("\n") + "\n"
+
+
+def _tool_commit() -> str:
+    """', commit <hash>[-dirty]' when the package runs from a git checkout of
+    ase-cli-tools, else '' (no git, an installed copy, any error)."""
+    try:
+        top = subprocess.run(["git", "-C", _PKG, "rev-parse", "--show-toplevel"],
+                             capture_output=True, text=True, timeout=10)
+        if (top.returncode != 0 or os.path.realpath(top.stdout.strip())
+                != os.path.realpath(os.path.dirname(_PKG))):
+            return ""
+        head = subprocess.run(["git", "-C", _PKG, "rev-parse", "--short=12",
+                               "HEAD"], capture_output=True, text=True, timeout=10)
+        if head.returncode != 0:
+            return ""
+        dirty = subprocess.run(["git", "-C", _PKG, "status", "--porcelain",
+                                "--untracked-files=no"],
+                               capture_output=True, text=True, timeout=10)
+        flag = "-dirty" if dirty.returncode == 0 and dirty.stdout.strip() else ""
+        return f", commit {head.stdout.strip()}{flag}"
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _index_spec(spec: Optional[str], path: Optional[str], flag: str) -> Optional[List[int]]:
+    """Atom indices from an option value or a file (0-based), or None."""
+    if spec and path:
+        raise GenerationError(f"give {flag} or {flag}-file, not both")
+    if path:
+        try:
+            with open(path) as fh:
+                spec = fh.read()
+        except OSError as exc:
+            raise GenerationError(f"cannot read {flag}-file {path!r}: {exc}")
+    if not spec:
+        return None
+    try:
+        indices = md_tools.parse_index_ranges(spec)
+    except ValueError as exc:
+        raise GenerationError(f"{flag}: {exc}")
+    if not indices:
+        raise GenerationError(f"{flag}: no atom index given")
+    return indices
+
+
+def md_features(cfg: NVTConfig):
+    """Validate the MD-only options and resolve them.
+
+    Returns (resolved, warnings): resolved holds the frozen and released index
+    lists, the parsed events, the PLUMED actions and md5 and the log interval.
+    Raises GenerationError on an option that cannot work."""
+    warnings: List[str] = []
+    errors: List[str] = []
+    resolved: Dict[str, object] = {}
+
+    if cfg.traj_interval < 0:
+        errors.append("--traj-interval must be >= 0 (0 switches the full "
+                      "trajectory off)")
+    if cfg.traj_interval == 0 and cfg.wrap:
+        errors.append("--wrap needs the full trajectory (--traj-interval > 0)")
+    log_interval = cfg.log_interval if cfg.log_interval is not None else cfg.traj_interval
+    if log_interval <= 0:
+        errors.append("the log needs an interval > 0: set --log-interval when "
+                      "--traj-interval is 0")
+    resolved["log_interval"] = log_interval
+
+    for name, value in (("--lean-interval", cfg.lean_interval),
+                        ("--restart-interval", cfg.restart_interval),
+                        ("--event-stride", cfg.event_stride)):
+        if value <= 0:
+            errors.append(f"{name} must be > 0")
+    if cfg.event_window < 0:
+        errors.append("--event-window must be >= 0")
+    if errors:
+        raise GenerationError("; ".join(errors))
+
+    if cfg.lean_traj and cfg.restart_frame and cfg.restart_interval % cfg.lean_interval:
+        warnings.append(f"the restart interval ({cfg.restart_interval}) is not a "
+                        f"multiple of the lean interval ({cfg.lean_interval}): "
+                        "a restarted run starts a new lean file instead of "
+                        "appending")
+    if cfg.lean_traj and cfg.nsteps % cfg.lean_interval:
+        warnings.append(f"--nsteps ({cfg.nsteps}) is not a multiple of the lean "
+                        f"interval ({cfg.lean_interval}): the next chunk starts "
+                        "a new lean file instead of appending")
+
+    frozen = _index_spec(cfg.freeze, cfg.freeze_file, "--freeze")
+    released = _index_spec(cfg.thermalize, cfg.thermalize_file, "--thermalize")
+    if frozen and released and set(frozen) & set(released):
+        both = sorted(set(frozen) & set(released))
+        raise GenerationError("atoms both frozen and thermalized: "
+                              + md_tools.format_index_ranges(both))
+    resolved["frozen"], resolved["released"] = frozen, released
+
+    events = None
+    if cfg.events:
+        try:
+            with open(cfg.events) as fh:
+                events = md_tools.parse_events_text(fh.read())
+        except OSError as exc:
+            raise GenerationError(f"cannot read --events {cfg.events!r}: {exc}")
+        except ValueError as exc:
+            raise GenerationError(f"--events {cfg.events}: {exc}")
+        if cfg.event_window < cfg.event_stride:
+            warnings.append("--event-window is shorter than --event-stride: an "
+                            "event file holds one frame")
+    resolved["events"] = events
+
+    resolved["plumed"] = None
+    if cfg.plumed is not None:
+        actions, md5 = _read_plumed(cfg.plumed)
+        errs, warns = plumed_tools.validate_bias_setup(
+            actions, cfg.nsteps,
+            cfg.restart_interval if cfg.restart_frame else None)
+        if errs:
+            raise GenerationError(f"PLUMED input {cfg.plumed}: " + "; ".join(errs))
+        warnings += [f"PLUMED input {cfg.plumed}: {w}" for w in warns]
+        resolved["plumed"] = (actions, md5)
+    return resolved, warnings
 
 
 def _traj_paths(cfg: NVTConfig):
@@ -237,27 +376,60 @@ def _param_values(cfg: NVTConfig, traj_path: str, wrapped_path: str) -> Dict[str
         "WRAPPED": repr(wrapped_path),
         "PLUMED_LOG": repr(cfg.plumed_log),
         "PREV_STEPS": repr(cfg.prev_steps),
+        "INFERENCE_SETTINGS": repr(cfg.inference_settings),
+        "LJ_SIGMA": repr(cfg.lj_sigma),
+        "LJ_EPSILON": repr(cfg.lj_epsilon),
+        "LJ_RC": repr(cfg.lj_rc),
+        "LOG_INTERVAL": str(cfg.log_interval if cfg.log_interval is not None
+                            else cfg.traj_interval),
+        "LEAN_TRAJ": repr(cfg.lean_traj),
+        "LEAN_INTERVAL": str(cfg.lean_interval),
+        "RESTART_FRAME": repr(cfg.restart_frame),
+        "RESTART_INTERVAL": str(cfg.restart_interval),
+        "FREEZE": "None",
+        "THERMALIZE": "None",
+        "EVENTS": "None",
+        "EVENT_STRIDE": str(cfg.event_stride),
+        "EVENT_WINDOW": str(cfg.event_window),
     }
 
 
+def _render_events(events) -> str:
+    """An EVENTS list literal, one event per line."""
+    if not events:
+        return "None"
+    lines = ["["]
+    lines += [f"    {event!r}," for event in events]
+    lines.append("]")
+    return "\n".join(lines)
+
+
 def _render_params(keys: List[str], values: Dict[str, str],
-                   plumed_lines: Optional[List[str]]) -> str:
+                   plumed: Optional[Tuple[List[str], str, str]] = None) -> str:
+    """The parameter block; plumed = (actions, source path, md5) appends the
+    embedded PLUMED input."""
     width = max((len(k) for k in keys), default=0)
     lines = [f"{k:<{width}} = {values[k]}" for k in keys]
-    if plumed_lines is not None:
+    if plumed is not None:
+        actions, source, md5 = plumed
         lines.append("")
-        lines.append("# PLUMED input embedded for reproducibility "
-                     "(one command per line):")
+        lines.append("# PLUMED input embedded for reproducibility (one action "
+                     "per line), read from")
+        lines.append("# PLUMED_SOURCE when the script was generated; the run "
+                     "stops if that file is")
+        lines.append("# present and its md5 differs from PLUMED_MD5.")
+        lines.append(f"PLUMED_SOURCE = {source!r}")
+        lines.append(f"PLUMED_MD5 = {md5!r}")
         lines.append("PLUMED_INPUT = [")
-        lines += [f"    {line!r}," for line in plumed_lines]
+        lines += [f"    {line!r}," for line in actions]
         lines.append("]")
     return "\n".join(lines)
 
 
 def _header(title: str, script_name: str) -> str:
     return Template(_load("header.py.tmpl")).substitute(
-        TITLE=title, VERSION=__version__, DATE=date.today(),
-        SCRIPT_NAME=script_name)
+        TITLE=title, VERSION=__version__, COMMIT=_tool_commit(),
+        DATE=date.today(), SCRIPT_NAME=script_name)
 
 
 # --------------------------------------------------------------------------- #
@@ -281,6 +453,16 @@ def generate_md_script(cfg: NVTConfig, script_name: str = "run_md.py") -> str:
     biased = cfg.plumed is not None
     traj_path, wrapped_path, fmt = _traj_paths(cfg)
     values = _param_values(cfg, traj_path, wrapped_path)
+
+    # MD-only options: validated here as well as in the front-end, so every
+    # caller (flags, wizard, API) gets the same checks.
+    features, _ = md_features(cfg)
+    if features["frozen"]:
+        values["FREEZE"] = repr(md_tools.format_index_ranges(features["frozen"]))
+    if features["released"]:
+        values["THERMALIZE"] = repr(md_tools.format_index_ranges(features["released"]))
+    values["EVENTS"] = _render_events(features["events"])
+    values["LOG_INTERVAL"] = str(features["log_interval"])
 
     # MD needs forces at every step; make the QM codes request them.
     _apply_force_keywords(values, cfg, needs_forces=True)
@@ -330,8 +512,11 @@ def generate_md_script(cfg: NVTConfig, script_name: str = "run_md.py") -> str:
     if biased:
         keys += registry.FEATURES["plumed"]["params"]
 
-    plumed_lines = _read_plumed_lines(cfg.plumed) if biased else None
-    params_block = _render_params(keys, values, plumed_lines)
+    plumed_block = None
+    if biased:
+        actions, md5 = features["plumed"]
+        plumed_block = (actions, cfg.plumed, md5)
+    params_block = _render_params(keys, values, plumed_block)
 
     job_label = job["label"]
     if thermo is not None:
@@ -340,20 +525,25 @@ def generate_md_script(cfg: NVTConfig, script_name: str = "run_md.py") -> str:
     if biased:
         title += " + PLUMED"
 
-    # Assemble: header + preamble + calculator + attach + job (+ wrap feature).
+    # Assemble: header + preamble + MD helpers + calculator + attach + job
+    # (+ wrap feature). The run-time helper modules are embedded verbatim.
+    attach = (Template(_load(registry.FEATURES["plumed"]["attach_template"]))
+              .substitute(PLUMED_TOOLS=_runtime_source(plumed_tools).rstrip("\n"))
+              if biased else _load("attach/plain.py.tmpl"))
     parts = [
         _header(title, script_name),
         Template(_load("preamble.py.tmpl")).substitute(PARAMS=params_block),
+        "\n" + _runtime_source(md_tools),
         Template(_load(comp["template"])).safe_substitute(
             CHARGE_SPIN=charge_spin_block),
-        _load(registry.FEATURES["plumed"]["attach_template"]) if biased
-        else _load("attach/plain.py.tmpl"),
+        attach,
     ]
     writer = _load("writers/traj.py.tmpl" if fmt == "traj" else "writers/xyz.py.tmpl")
     driver_text = _load(driver_template).strip("\n")
     parts.append(
         Template(_load(job["template"])).substitute(
-            DRIVER=driver_text, TRAJ_WRITER=writer.rstrip("\n"))
+            DRIVER=driver_text,
+            TRAJ_WRITER=textwrap.indent(writer.rstrip("\n"), "    "))
     )
     if cfg.wrap:
         parts.append(_load(registry.FEATURES["wrap"]["append_template"]))

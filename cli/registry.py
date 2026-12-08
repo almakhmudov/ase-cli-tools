@@ -57,7 +57,7 @@ CALCULATORS = {
                 "label": f"UMA ({name})",
                 "desc": desc,
                 "template": "calculators/uma.py.tmpl",
-                "params": ["CHECKPOINT", "TASK_NAME"],
+                "params": ["CHECKPOINT", "TASK_NAME", "INFERENCE_SETTINGS"],
                 "values": {"TASK_NAME": name},
                 **({"uses_charge_spin": True} if name == "omol" else {}),
             }
@@ -178,6 +178,14 @@ CALCULATORS = {
         "template": "calculators/espresso.py.tmpl",
         "uses_charge_spin": True,
     },
+    "lj": {
+        "label": "Lennard-Jones (ASE; cheap test potential)",
+        # ASE's LennardJones with argon-like defaults: no model file, no GPU, no
+        # extra package. Meant for testing scripts and workflows (the tool's own
+        # tests use it), not for production. Variant-less like ORCA.
+        "params": ["LJ_SIGMA", "LJ_EPSILON", "LJ_RC"],
+        "template": "calculators/lj.py.tmpl",
+    },
 }
 
 
@@ -282,6 +290,15 @@ def resolve_thermostat(job: str, thermostat: "str | None" = None):
     return name, thermostats[name]
 
 # --- jobs (ensembles / drivers) -------------------------------------------- #
+# Parameters every MD job carries (None/defaults switch the feature off): the
+# log cadence, the lean and restart writers, frozen and released atom groups and
+# the event monitor.
+MD_EXTRA_PARAMS = [
+    "LOG_INTERVAL", "LEAN_TRAJ", "LEAN_INTERVAL", "RESTART_FRAME",
+    "RESTART_INTERVAL", "FREEZE", "THERMALIZE", "EVENTS", "EVENT_STRIDE",
+    "EVENT_WINDOW",
+]
+
 # Every MD job shares the ``jobs/md.py.tmpl`` tail (velocities, reporter, run,
 # final frame) and supplies the dynamics driver that builds ``dyn``: a
 # thermostatted job lists ``thermostats`` (the driver is chosen with
@@ -296,7 +313,7 @@ JOBS = {
         "params": [
             "TEMPERATURE", "TIMESTEP", "NSTEPS", "TRAJ_INTERVAL", "SEED",
             "TRAJ", "LOG", "LAST_FRAME",
-        ],
+        ] + MD_EXTRA_PARAMS,
     },
     "nve": {
         "label": "NVE (microcanonical)",
@@ -306,7 +323,7 @@ JOBS = {
         "params": [
             "TEMPERATURE", "TIMESTEP", "NSTEPS", "TRAJ_INTERVAL", "SEED",
             "TRAJ", "LOG", "LAST_FRAME",
-        ],
+        ] + MD_EXTRA_PARAMS,
     },
     "singlepoint": {
         "label": "Single-point energy & forces",

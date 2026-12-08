@@ -23,7 +23,7 @@ dependencies = [
 ase-cli-tools = "cli.app:app"
 
 [tool.setuptools]
-packages = ["cli"]
+packages = ["cli", "cli.runtime"]
 
 [tool.setuptools.package-data]
 # ship the skeleton templates with the package

@@ -15,10 +15,13 @@ atoms.set_constraint(atoms.constraints + [FixCom()])
 friction = FRICTION if FRICTION is not None else 0.01   # fs^-1
 print(f"Langevin: T={TEMPERATURE} K, dt={TIMESTEP} fs, friction={friction} /fs",
       flush=True)
+# The random forces come from thermo_rng (seeded from SEED; restored from a
+# restart frame on a restart).
 dyn = Langevin(
     atoms,
     timestep=TIMESTEP * units.fs,
     temperature_K=TEMPERATURE,
     friction=friction / units.fs,
     fixcm=False,
+    rng=thermo_rng,
 )

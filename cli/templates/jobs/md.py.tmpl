@@ -1,4 +1,14 @@
 
+# --- frozen atoms (ASE FixAtoms) ---------------------------------------------
+from ase.constraints import FixAtoms
+
+frozen = parse_index_ranges(FREEZE, len(atoms)) if FREEZE else []
+released = parse_index_ranges(THERMALIZE, len(atoms)) if THERMALIZE else []
+if frozen:
+    atoms.set_constraint(list(atoms.constraints) + [FixAtoms(indices=frozen)])
+    print(f"Frozen: {len(frozen)} atoms ({format_index_ranges(frozen)}, "
+          "0-based).", flush=True)
+
 # --- initial velocities ------------------------------------------------------
 from ase.md.velocitydistribution import Stationary, ZeroRotation
 try:
@@ -9,6 +19,8 @@ except ImportError:  # ASE < 3.29
     )
 
 if restart and np.any(atoms.get_momenta()):
+    if frozen:      # atoms frozen in this run keep no momentum from the frame
+        atoms.set_momenta(atoms.get_momenta(), apply_constraint=True)
     print(f"Restart: carrying over positions and velocities "
           f"(T = {atoms.get_temperature():.1f} K).", flush=True)
 else:
@@ -20,10 +32,28 @@ else:
     if not periodic:
         ZeroRotation(atoms)          # only meaningful for an isolated molecule
 
+# Release of a group: fresh thermal momenta for it, its net momentum removed.
+if released:
+    _t_group = thermalize_group(atoms, released, TEMPERATURE,
+                                np.random.default_rng([SEED, 2, start_step]))
+    print(f"Thermalized: {len(released)} atoms ({format_index_ranges(released)}"
+          f", 0-based) with fresh momenta at {TEMPERATURE} K (group T = "
+          f"{_t_group:.1f} K, net momentum removed); system T = "
+          f"{atoms.get_temperature():.1f} K.", flush=True)
+
+# --- thermostat random numbers -----------------------------------------------
+# CSVR and Langevin draw from this generator (NVE and Nose-Hoover do not).
+thermo_rng, _rng_note = thermostat_rng(SEED, restart_rng_state, start_step)
+
 # --- integrator / dynamics ---------------------------------------------------
 from ase.io.trajectory import Trajectory
 from ase.calculators.singlepoint import SinglePointCalculator
 $DRIVER
+if thermo_rng is not None and hasattr(dyn, "rng"):
+    print(f"Thermostat random numbers: {_rng_note}.", flush=True)
+# Continue the step count of the run the restart frame came from: observers
+# fire at absolute steps and are not called again at the joint.
+dyn.nsteps = start_step
 
 # --- per-frame reporter (log file + stdout, with density and ETA) ------------
 class MDReporter:
@@ -42,6 +72,7 @@ class MDReporter:
         self.atoms = atoms
         self.dt_fs = dt_fs
         self.total_steps = total_steps
+        self.step0 = dyn.nsteps
         self.frame = 0
         self.t_start = None
         self.fh = open(log_path, "w")
@@ -52,10 +83,11 @@ class MDReporter:
         if self.t_start is None:
             self.t_start = time.time()
         step = self.dyn.get_number_of_steps()
+        done = step - self.step0
         epot = self.atoms.get_potential_energy()
         ekin = self.atoms.get_kinetic_energy()
         elapsed = time.time() - self.t_start
-        eta = (elapsed / step) * max(self.total_steps - step, 0) if step > 0 else None
+        eta = (elapsed / done) * max(self.total_steps - done, 0) if done > 0 else None
         line = ("{:>10d} {:>14.2f} {:>18.6f} {:>18.6f} {:>18.6f} {:>14.3f} "
                 "{:>10.2f} {:>12s}").format(
             self.frame, step * self.dt_fs, epot, ekin, epot + ekin,
@@ -72,27 +104,73 @@ class MDReporter:
         self.fh.close()
 
 
-# --- outputs (back up any previous run's files first) ------------------------
-for _out in (TRAJ, LOG, LAST_FRAME):
+# --- outputs ------------------------------------------------------------------
+# Fresh run: an earlier file of the same name is backed up (renamed). Restart
+# from a restart frame: per-run outputs get new names '<name>_from<step>' and
+# nothing earlier is renamed or overwritten.
+if tool_restart:
+    TRAJ = per_run_name(TRAJ, start_step)
+    LOG = per_run_name(LOG, start_step)
+    LAST_FRAME = per_run_name(LAST_FRAME, start_step)
+for _out in (TRAJ if TRAJ_INTERVAL > 0 else None, LOG, LAST_FRAME):
     backup_if_exists(_out)
+if TRAJ_INTERVAL > 0:
 $TRAJ_WRITER
+else:
+    _close_traj = lambda: None      # full trajectory switched off
 reporter = MDReporter(dyn, atoms, LOG, TIMESTEP, NSTEPS)
-dyn.attach(reporter, interval=TRAJ_INTERVAL)
+dyn.attach(reporter, interval=LOG_INTERVAL)
+
+lean = None
+if LEAN_TRAJ:
+    if not tool_restart:
+        backup_if_exists(LEAN_TRAJ)
+    lean = LeanWriter(LEAN_TRAJ, atoms, dyn, tool_restart, start_step)
+    dyn.attach(lean, interval=LEAN_INTERVAL)
+    print(f"Lean trajectory (positions, cell, step): {lean.path} every "
+          f"{LEAN_INTERVAL} steps.", flush=True)
+
+restart_writer = None
+if RESTART_FRAME:
+    restart_writer = RestartWriter(RESTART_FRAME, atoms, dyn, TIMESTEP, SEED,
+                                   thermo_rng if hasattr(dyn, "rng") else None)
+    dyn.attach(restart_writer, interval=RESTART_INTERVAL)
+    print(f"Restart frame (positions, momenta, step, RNG state): "
+          f"{RESTART_FRAME} every {RESTART_INTERVAL} steps and at the end.",
+          flush=True)
+
+monitor = None
+if EVENTS:
+    monitor = EventMonitor(EVENTS, atoms, dyn, EVENT_STRIDE, EVENT_WINDOW,
+                           TIMESTEP)
+    dyn.attach(monitor, interval=EVENT_STRIDE)
+    print(f"Event monitor: {len(EVENTS)} event(s) checked every {EVENT_STRIDE} "
+          f"steps; the last {EVENT_WINDOW} steps are kept for events/.",
+          flush=True)
 
 # --- run ---------------------------------------------------------------------
-# Attached observers fire once at step 0, so the initial state is frame 0.
+# On a fresh run the observers fire once at step 0, so the initial state is
+# frame 0; on a restart they first fire at the next multiple of their interval.
+print(f"[md] steps {start_step} -> {start_step + NSTEPS} "
+      f"(t = {start_step * TIMESTEP:.2f} -> "
+      f"{(start_step + NSTEPS) * TIMESTEP:.2f} fs)", flush=True)
 _t0 = time.time()
 dyn.run(NSTEPS)
 _wall = time.time() - _t0
 _close_traj()
 reporter.close()
+if lean is not None:
+    lean.close()
+if restart_writer is not None:
+    restart_writer()                 # the last step (no-op if just written)
 print(f"[md] {NSTEPS} steps in {_wall:.1f} s "
-      f"({1000 * _wall / max(NSTEPS, 1):.2f} ms/step) -> {TRAJ}", flush=True)
+      f"({1000 * _wall / max(NSTEPS, 1):.2f} ms/step) -> {TRAJ if TRAJ_INTERVAL > 0 else LOG}",
+      flush=True)
 
 # --- final frame (extxyz) ----------------------------------------------------
 out = atoms.copy()
 out.arrays.pop("momenta", None)
-out.info = {"step": NSTEPS, "time_fs": NSTEPS * TIMESTEP}
+out.info = {"step": dyn.nsteps, "time_fs": dyn.nsteps * TIMESTEP}
 out.calc = SinglePointCalculator(out, energy=atoms.get_potential_energy())
 write(LAST_FRAME, out, format="extxyz")
 print(f"[md] wrote final frame -> {LAST_FRAME}", flush=True)

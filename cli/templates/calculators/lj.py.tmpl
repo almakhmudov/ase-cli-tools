@@ -1,0 +1,9 @@
+
+# --- calculator: Lennard-Jones (ASE; cheap test potential) -------------------
+# One pair potential for every element (eV, Angstrom); smooth=True makes the
+# energy go to zero at the cut-off so NVE conserves it. For tests and workflow
+# checks, not production.
+from ase.calculators.lj import LennardJones
+
+base_calc = LennardJones(sigma=LJ_SIGMA, epsilon=LJ_EPSILON, rc=LJ_RC,
+                         smooth=True)
