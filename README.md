@@ -61,18 +61,25 @@ pip install -e .
 
 ### UMA backend (optional)
 
-The UMA calculator (`--calculator uma`, the default) needs FairChem and PyTorch:
+The UMA calculator (`--calculator uma`, the default) needs FairChem and PyTorch.
+The tested combination is fairchem-core 2.26.0 with torch 2.13 (fairchem-core
+2.26.0 requires Python 3.11 or later and ASE 3.26 or later):
 
 ```bash
-pip install fairchem-core==2.21.0 torch==2.8.0
+pip install fairchem-core==2.26.0 torch==2.13.0
 ```
 
-The `torch==2.8.0` wheel pulls the CUDA build. For a CPU-only machine, use the
-CPU wheel instead:
+The `torch==2.13.0` wheel pulls the CUDA build on Linux. For a CPU-only machine,
+use the CPU wheel instead:
 
 ```bash
-pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+pip install torch==2.13.0 --index-url https://download.pytorch.org/whl/cpu
 ```
+
+fairchem-core 2.26.0 selects its fast "nitro" inference settings by default;
+they need CUDA and one of the checkpoints Nitro supports, and anything else runs
+with the "multigpu" settings and a warning in the log (see `--inference-settings`
+under "Long MD runs").
 
 ### MACE backend (optional)
 
@@ -130,12 +137,34 @@ scripts.
 
 ### PLUMED biasing (optional)
 
-Biased runs (`--plumed`) need PLUMED's Python interface, easiest from
-conda-forge:
+Biased runs (`--plumed`) need the PLUMED library and its Python interface.
+For metadynamics (`METAD`) the conda-forge build is enough:
 
 ```bash
-conda install -c conda-forge py-plumed=2.9.2
+conda install -c conda-forge plumed=2.10.0 py-plumed=2.10.0
 ```
+
+The conda-forge builds (checked: 2.9.2 and 2.10.0) are configured without the
+optional modules, so **OPES** (`OPES_METAD`, `OPES_METAD_EXPLORE`) is missing
+(`plumed config module opes` prints `opes off`). For OPES, build PLUMED from
+source with the module switched on (a bare module name adds it to the default
+set) and install the Python interface with pip against that library:
+
+```bash
+PREFIX=$HOME/software/plumed_opes               # any folder you can write to
+curl -LO https://github.com/plumed/plumed2/releases/download/v2.10.0/plumed-src-2.10.0.tgz
+tar xzf plumed-src-2.10.0.tgz && cd plumed-2.10.0
+./configure --prefix=$PREFIX --enable-modules=opes
+make -j 8 && make install
+export PATH=$PREFIX/bin:$PATH
+export LD_LIBRARY_PATH=$PREFIX/lib:$LD_LIBRARY_PATH
+export PLUMED_KERNEL=$PREFIX/lib/libplumedKernel.so   # .dylib on macOS
+plumed config module opes                       # must print "opes on"
+pip install plumed==2.10.0                      # the Python interface only
+```
+
+Keep the three `export` lines in the job script: the Python interface finds
+the library through `PLUMED_KERNEL`.
 
 ## Usage
 
@@ -155,7 +184,9 @@ and so on. Every typed prompt shows its default in parentheses and accepts a
 blank to use it. Charge and spin are only asked when the chosen calculator uses them
 (ORCA, UMA `omol`, MACE-POLAR and Orb-v3-omol), and the Nose-Hoover thermostat parameters
 are behind an optional step so you can leave them at their defaults. The wizard
-exposes the same options as the flags, so nothing is reachable by flag alone.
+exposes the same options as the flags, except the options for long MD runs
+(device, inference settings, frozen and thermalized atoms, lean trajectory,
+restart frames, events; see "Long MD runs"), which are flag-only for now.
 
 You are never locked into a linear path. At **every** step you can go **back** to
 change the previous answer — including the job type — or **quit** the whole
@@ -281,8 +312,10 @@ velocities). For NVT, `--thermostat` picks the thermostat:
   (Bussi-Donadio-Parrinello), coupling time set by `--taut` (fs; omit for the
   same auto value as `--tdamp`).
 
-`--seed` sets the RNG seed for the initial Maxwell-Boltzmann velocities (default
-`42`) so a fresh-start run is reproducible.
+`--seed` sets the RNG seed (default `42`) for the initial Maxwell-Boltzmann
+velocities and for the random numbers of the CSVR and Langevin thermostats, so a
+run is reproducible: the same seed gives the same trajectory on the same
+hardware and software, and different seeds give independent runs.
 
 `--calculator` chooses the backend (`uma`, `mace`, `orb`, `grace`, `orca`,
 `espresso`), with `-c`/`--checkpoint` pointing at that backend's model file where
@@ -339,6 +372,147 @@ single-point script (energy always; forces — and stress if periodic — unless
 force-convergence threshold (default `0.05` eV/Å) and `--nsteps` caps the
 iterations; it relaxes atomic positions only (cell fixed) and writes the path to
 `opt.traj`, the step log to `opt.log` and the final structure to `optimized.xyz`.
+
+### Long MD runs (flag-only options)
+
+These `md run` options support long production runs in chunks. They are flags
+only (the wizard does not ask for them yet). **Atom indices are 0-based** (ASE
+order) everywhere; a list is written as indices and inclusive ranges, separated
+by commas or blanks, e.g. `0-19,25`; in a file, `#` starts a comment.
+
+**Device.** `--device auto|cuda|cpu` (default `auto`). With `cuda`, a UMA script
+stops before the first step unless PyTorch can allocate memory on the GPU; it
+never runs on the CPU instead. With `auto` and no usable GPU it prints a
+`WARNING` block and runs on the CPU.
+
+**UMA inference settings.** `--inference-settings NAME` (UMA only; also on
+`sp run` and `relax run`) passes one of FairChem's named settings (fairchem-core
+2.26.0: `default` (= `nitro`), `nitro`, `multigpu`, `high-precision`, `batch`,
+`traineval`); omit it for FairChem's default. After a warm-up call the script
+prints the settings requested and those in use:
+
+```
+[uma] inference settings requested: FairChem default; in use: ...; device: cuda
+```
+
+FairChem itself logs `Running (...) with inference settings: <name>`, or, when
+Nitro cannot serve a request, `UMA Nitro cannot serve this request: ...` and
+then runs the `multigpu` settings. Two side effects of fairchem-core 2.26.0 to
+know about: loading a model reseeds NumPy's global random generator (seed 41),
+which is why the generated scripts give the thermostats their own seeded
+generator; and FairChem caches the checkpoint's md5 in a file
+`<checkpoint>.md5` beside the checkpoint when that folder is writable.
+
+**PLUMED input.** `--plumed FILE` reads the file when the script is generated
+and embeds it **one action per line** (continuation blocks `...` joined,
+comments and blank lines dropped, nothing after `ENDPLUMED`), together with the
+file's name and md5. At run time the embedded copy is what runs; if the file is
+in the working directory and its md5 has changed, the script stops and asks to
+be regenerated. Refused when generating: `INCLUDE`, a `RESTART` action or
+`RESTART=` keyword (the script switches PLUMED's restart on and off itself) and
+`UNITS NATURAL`.
+
+**Restart frames.** `--restart-frame restart.traj --restart-interval N` writes
+one frame every `N` steps and at the end of the run: positions, cell, momenta,
+the absolute step, the seed and, for CSVR and Langevin, the state of the
+thermostat's random generator. The file is replaced atomically (written to
+`restart.traj.tmp`, then renamed), so a run killed at any moment leaves a
+complete frame. Continue with the same command plus `-r restart.traj` (and
+without `-s`); `-n` is then the number of *further* steps. The step count goes
+on from the frame (log, trajectories, PLUMED's step), and outputs of the
+continuation get new names, `<name>_from<step><ext>` (e.g.
+`equil_from2000.log`), so nothing earlier is renamed or overwritten. The lean
+trajectory is appended to when it ends at the frame's step, otherwise a
+`_from<step>` file is started. `-r` with an ordinary structure file
+(e.g. `last_frame.extxyz`) still works as before; `--prev-steps` then gives the
+previous step count for PLUMED.
+
+What a restart from a restart frame restores, per thermostat (ASE 3.29):
+
+| `--job` / `--thermostat` | what the integrator carries between steps | after a restart |
+|---|---|---|
+| `nvt --thermostat csvr` (ASE `Bussi`) | the random generator; a diagnostic sum `transferred_energy` | exact: positions, momenta and the generator state are restored; `transferred_energy` starts again at 0 |
+| `nvt --thermostat langevin` | the random generator | exact: positions, momenta and the generator state are restored |
+| `nvt --thermostat nose_hoover` (ASE `NoseHooverChainNVT`) | the chain positions and momenta (`_eta`, `_p_eta`) | not exact: the chain variables are not saved and start again at 0 |
+| `nve` (velocity Verlet) | nothing | exact |
+
+"Exact" means the 2 x N run reproduces the 2N run in one go (tested to 1e-10 Å
+with a Lennard-Jones calculator on the CPU); on a GPU, floating-point
+non-determinism can still make long runs diverge.
+
+**Biased restarts.** Before PLUMED starts on a restart, the script checks the
+bias files of every `METAD` and `OPES_METAD`/`OPES_METAD_EXPLORE` action
+against the restart step, prints one `[plumed restart]` line per check and
+stops, without changing any file, on an error:
+
+- `METAD`: the `FILE` (default `HILLS`) must exist and hold no hill after the
+  restart time; a count different from `step // PACE` is a warning.
+- OPES: the state file must exist and must have been written at the restart
+  time. For this the input needs `STATE_WFILE=...`, `STATE_RFILE=` the same
+  file and `STATE_WSTRIDE` (and no `STORE_STATES`); with restart frames,
+  `STATE_WSTRIDE` must equal `--restart-interval` and `-n` must be a multiple
+  of it. The generator refuses the input otherwise. Kernels in `FILE` (default `KERNELS`) after the restart
+  time give a warning.
+- Numbers in these files are read by column, so give `PRINT`, `METAD` and
+  OPES a `FMT` with a width (e.g. `FMT=%20.12f`); without one, columns can
+  run together and the check stops with a hint.
+
+PLUMED skips the bias update at the first step of each run, so the joint
+deposits no extra hill or kernel; the `COLVAR` line of the joint step appears
+once at the end of the first run and once at the start of the next.
+
+**Frozen atoms and thermalized groups.** `--freeze 0-19` (or `--freeze-file
+f.txt`) holds atoms fixed with ASE `FixAtoms`; their momenta are zero and the
+degrees of freedom are counted for the temperature. `--thermalize 0-19` (or
+`--thermalize-file`) draws fresh Maxwell-Boltzmann momenta at `-T` for those
+atoms at the start of the run and removes their net momentum, e.g. to release
+a frozen group on a restart (restart without `--freeze`, with `--thermalize`).
+A frozen and a thermalized set must not overlap.
+
+**Writers.** The full trajectory (`--traj-interval`, positions, momenta,
+energies, forces) stays the default; `--traj-interval 0` switches it off.
+`--lean-traj lean.traj --lean-interval N` writes positions, cell and step only.
+`--log-interval N` sets the log cadence (default: `--traj-interval`).
+
+**Events.** `--events events.txt` watches distances during the run. Each line
+is
+
+```
+name  d   i j      <|>  threshold  n
+name  dd  i j k l  <|>  threshold  n
+```
+
+with `d` the distance i-j and `dd` the difference d(i,j) - d(k,l) (Å, minimum
+image in periodic cells), and `<` or `>` the side of the threshold that counts
+as the event; it fires when the value stays on that side for `n` consecutive
+checks. Checks run every `--event-stride` steps (default 5),
+and the frames of the last `--event-window` steps (default 2000; positions and
+momenta, one every stride) are kept in memory. When an event fires, they are
+written to `events/event_<step>.traj` and a line to `events/events.log`; the
+run goes on, and the event fires again only after `n` checks on the other side
+of the threshold.
+
+**Example: a biased run in chunks.**
+
+```bash
+# chunk 1
+ase-cli-tools md run --job nvt --thermostat csvr --taut 100 -c uma.pt -s box.xyz \
+    --cell "20 20 20" --charge 0 --multiplicity 1 -T 300 --timestep 0.5 -n 2000 \
+    --device cuda --plumed plumed.dat --traj-interval 0 --log-interval 50 \
+    --lean-traj lean.traj --lean-interval 50 \
+    --restart-frame restart.traj --restart-interval 2000 -o chunk1.py
+# chunk 2 and later: same options, -r instead of -s
+ase-cli-tools md run --job nvt --thermostat csvr --taut 100 -c uma.pt -r restart.traj \
+    --cell "20 20 20" --charge 0 --multiplicity 1 -T 300 --timestep 0.5 -n 2000 \
+    --device cuda --plumed plumed.dat --traj-interval 0 --log-interval 50 \
+    --lean-traj lean.traj --lean-interval 50 \
+    --restart-frame restart.traj --restart-interval 2000 -o chunk.py
+```
+
+**Tests.** `python -m unittest discover -s tests -t . -v` from the repository
+root runs the unit tests and short MD runs with ASE's Lennard-Jones calculator
+(`--calculator lj`, no model file, no GPU); the PLUMED runs are skipped, with
+the reason printed, when PLUMED or its OPES module is missing.
 
 Command layout:
 

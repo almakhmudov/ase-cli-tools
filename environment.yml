@@ -3,15 +3,23 @@
 # Create with:
 #     conda env create -f environment.yml
 #     conda activate ase-cli-tools
+#     pip install -e .
 #
-# Versions are pinned to a known-good, tested combination. PLUMED is installed
-# from conda-forge (the "nompi" build is sufficient for these single-process
-# runs); py-plumed provides the Python interface used for biased MD.
+# Versions are pinned to a known-good, tested combination: fairchem-core 2.26.0
+# (UMA, with the "nitro" inference settings), torch 2.13, ASE 3.29, Python 3.11.
 #
 # NOTE on PyTorch / CUDA:
-#   The pip `torch==2.8.0` wheel below pulls the CUDA 12 build, which is what
-#   you want on GPU nodes. For a CPU-only machine install the CPU wheel instead,
-#   e.g.  pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+#   The pip `torch==2.13.0` wheel below pulls the CUDA build on Linux, which is
+#   what you want on GPU nodes. For a CPU-only machine install the CPU wheel,
+#   e.g.  pip install torch==2.13.0 --index-url https://download.pytorch.org/whl/cpu
+#
+# NOTE on PLUMED (biased MD, --plumed):
+#   PLUMED is NOT in this file. The conda-forge builds of PLUMED (2.9.2, 2.10.0)
+#   are configured without optional modules, so OPES (OPES_METAD,
+#   OPES_METAD_EXPLORE) is missing. Build PLUMED from source with
+#   --enable-modules=opes and install its Python interface with pip; see the
+#   README, section "PLUMED biasing". Metadynamics (METAD) alone works with the
+#   conda-forge build:  conda install -c conda-forge plumed=2.10.0 py-plumed=2.10.0
 
 name: ase-cli-tools
 
@@ -24,24 +32,20 @@ dependencies:
 
   # --- core scientific stack -------------------------------------------------
   - ase=3.29          # NVT integrators, I/O; >=3.29 provides thermalize_momenta
-  - numpy=2.4
-  - scipy=1.17
+  - numpy>=2.0,<2.5   # fairchem-core 2.26.0 requires numpy <2.5
+  - scipy>=1.15
 
   # --- command-line interface ------------------------------------------------
   - typer>=0.12       # the `ase-cli-tools` CLI front-end
   - questionary>=2.0  # arrow-key interactive wizard
 
-  # --- PLUMED (biased MD: metadynamics, walls, ...) --------------------------
-  - plumed=2.9.2
-  - py-plumed=2.9.2
-
   # --- installed via pip -----------------------------------------------------
   - pip:
-      # FairChem provides the UMA calculator; this pulls in torch, e3nn,
-      # numba and the other runtime dependencies automatically.
-      - fairchem-core==2.21.0
+      # FairChem provides the UMA calculator; this pulls in e3nn, numba and the
+      # other runtime dependencies. 2.26.0 requires Python >=3.11 and torch 2.13.
+      - fairchem-core==2.26.0
       # Pinned for reproducibility; see the CUDA/CPU note above.
-      - torch==2.8.0
+      - torch==2.13.0
       # MACE calculators (--calculator mace) are installed from source, not via
       # pip here; the MACE-POLAR variant also needs graph_electrostatics. See
       # the README:
