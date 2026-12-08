@@ -9,7 +9,7 @@ from cli.config import JobConfig
 from cli.runtime import md_tools, plumed_tools
 from cli.runtime.plumed_tools import PlumedInputError
 
-from .helpers import TempDirTest
+from .helpers import TempDirTest, opes_probe, plumed_status, skip_unless
 
 
 class PlumedInputTests(unittest.TestCase):
@@ -309,6 +309,19 @@ class GenerateTests(TempDirTest):
             self.compile(generate.generate_singlepoint_script(cfg))
             cfg.job = "relax"
             self.compile(generate.generate_relax_script(cfg))
+
+
+
+class PlumedProbeTests(unittest.TestCase):
+    """The OPES probe may refuse its line only because the action is unknown
+    (no opes module); any other refusal is a bug of the probe line, which
+    would otherwise skip the OPES tests on a PLUMED that has the module."""
+
+    @skip_unless(plumed_status)
+    def test_opes_probe_refused_only_as_unknown_action(self):
+        kind, msg = opes_probe()
+        self.assertIn(kind, ("ok", "unknown"),
+                      f"the OPES probe line was refused for another reason:\n{msg}")
 
 
 if __name__ == "__main__":

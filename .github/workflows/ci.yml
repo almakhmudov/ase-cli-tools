@@ -149,3 +149,52 @@ jobs:
 
       - name: Unit tests and biased restart runs
         run: python -m unittest discover -s tests -t . -v
+
+  tests-plumed-opes:
+    name: Tests with PLUMED built from source (OPES)
+    runs-on: ubuntu-latest
+    env:
+      PLUMED_VERSION: "2.10.0"
+      PLUMED_PREFIX: /home/runner/plumed_opes
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache the PLUMED build
+        id: cache-plumed
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/plumed_opes
+          key: plumed-${{ env.PLUMED_VERSION }}-opes-${{ runner.os }}-v1
+
+      - name: Build PLUMED with the opes module
+        if: steps.cache-plumed.outputs.cache-hit != 'true'
+        run: |
+          curl -sfLO https://github.com/plumed/plumed2/releases/download/v${PLUMED_VERSION}/plumed-src-${PLUMED_VERSION}.tgz
+          tar xzf plumed-src-${PLUMED_VERSION}.tgz
+          cd plumed-${PLUMED_VERSION}
+          ./configure --prefix=$PLUMED_PREFIX --enable-modules=opes --disable-mpi --disable-python
+          make -j4
+          make install
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "ase>=3.29" "numpy<2.5" "typer>=0.12" "questionary>=2.0" \
+            "plumed==${PLUMED_VERSION}"
+
+      - name: Unit tests and biased restart runs (OPES must run)
+        run: |
+          export PATH=$PLUMED_PREFIX/bin:$PATH
+          export LD_LIBRARY_PATH=$PLUMED_PREFIX/lib:$LD_LIBRARY_PATH
+          export PLUMED_KERNEL=$PLUMED_PREFIX/lib/libplumedKernel.so
+          plumed config module opes
+          python -m unittest discover -s tests -t . -v 2>&1 | tee unittest.log
+          test "${PIPESTATUS[0]}" -eq 0
+          grep -q "test_opes_restart .* ok$" unittest.log

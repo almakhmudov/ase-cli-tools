@@ -53,9 +53,11 @@ def check(test, proc, what):
 
 
 def _probe(code):
+    """Run code in a fresh interpreter: (succeeded, last stderr line, stderr)."""
     proc = subprocess.run([sys.executable, "-c", textwrap.dedent(code)],
                           capture_output=True, text=True, timeout=60)
-    return proc.returncode == 0, (proc.stderr.strip().splitlines() or [""])[-1]
+    last = (proc.stderr.strip().splitlines() or [""])[-1]
+    return proc.returncode == 0, last, proc.stderr
 
 
 _PLUMED_PROBE = """
@@ -70,9 +72,21 @@ _PLUMED_PROBE = """
     p.cmd("readInputLine", "METAD ARG=d PACE=10 HEIGHT=0.1 SIGMA=0.1 FILE=%s")
 """ % os.devnull
 
+# A complete, valid OPES line: the probe engine sets no kT, so TEMP is given,
+# and BARRIER (kJ/mol, PLUMED's default unit) lies well above kT at 300 K
+# (2.49 kJ/mol). With a valid line PLUMED refuses it only when the action is
+# not compiled in.
+OPES_PROBE_LINE = ("OPES_METAD_EXPLORE ARG=d PACE=10 TEMP=300 BARRIER=20 "
+                   "SIGMA=0.1 FILE=%s" % os.devnull)
 _OPES_PROBE = _PLUMED_PROBE + """
-    p.cmd("readInputLine", "OPES_METAD_EXPLORE ARG=d PACE=10 BARRIER=1 SIGMA=0.1 FILE=%s")
-""" % os.devnull
+    p.cmd("readInputLine", "%s")
+""" % OPES_PROBE_LINE
+
+# PLUMED's messages for an action it does not know: 'Action "X" is not known.'
+# (ActionRegister; for a module that is switched off it adds 'An Action named
+# "X" is available in module ...'), and 'I cannot understand line' (PlumedMain).
+UNKNOWN_ACTION_MARKERS = ('"OPES_METAD_EXPLORE" is not known',
+                          "I cannot understand line")
 
 _cache = {}
 
@@ -80,23 +94,41 @@ _cache = {}
 def plumed_status():
     """(available, reason) for PLUMED's Python interface with METAD."""
     if "plumed" not in _cache:
-        ok, why = _probe(_PLUMED_PROBE)
+        ok, why, _ = _probe(_PLUMED_PROBE)
         _cache["plumed"] = (ok, "" if ok else f"PLUMED Python interface not "
                             f"usable here ({why})")
     return _cache["plumed"]
 
 
-def opes_status():
-    """(available, reason) for PLUMED with the opes module."""
-    if "opes" not in _cache:
-        ok, why = plumed_status()
-        if not ok:
-            _cache["opes"] = (False, why)
+def opes_probe():
+    """('ok' | 'unknown' | 'error', message) of the OPES probe; None when
+    PLUMED itself is not usable."""
+    if "opes_probe" not in _cache:
+        if not plumed_status()[0]:
+            _cache["opes_probe"] = None
         else:
-            ok, why = _probe(_OPES_PROBE)
-            _cache["opes"] = (ok, "" if ok else "PLUMED has no opes module "
-                              f"(OPES_METAD_EXPLORE refused: {why})")
-    return _cache["opes"]
+            ok, why, err = _probe(_OPES_PROBE)
+            if ok:
+                _cache["opes_probe"] = ("ok", "")
+            elif any(m in err for m in UNKNOWN_ACTION_MARKERS):
+                _cache["opes_probe"] = ("unknown", why)
+            else:
+                _cache["opes_probe"] = ("error", err.strip()[-2000:])
+    return _cache["opes_probe"]
+
+
+def opes_status():
+    """(available, reason) for PLUMED with the opes module. Only an unknown
+    action counts as 'no opes module'; any other refusal of the probe line is
+    a bug of the probe, reported by test_units.PlumedProbeTests, and is not
+    turned into a skip of the OPES tests."""
+    ok, why = plumed_status()
+    if not ok:
+        return False, why
+    kind, msg = opes_probe()
+    if kind == "unknown":
+        return False, f"PLUMED has no opes module (OPES_METAD_EXPLORE refused: {msg})"
+    return True, ""
 
 
 def skip_unless(status):

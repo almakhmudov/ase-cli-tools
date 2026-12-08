@@ -63,9 +63,11 @@ class RunTest(TempDirTest):
 class RestartExactTests(RunTest):
     """2 x 200 steps with a restart against 400 steps in one go."""
 
-    def compare(self, thermostat):
+    def compare(self, thermostat=None, job="nvt"):
         one, two = self.two_dirs()
-        args = BASE + ["--thermostat", thermostat, "--restart-interval", "200"]
+        args = BASE + ["--job", job, "--restart-interval", "200"]
+        if thermostat:
+            args += ["--thermostat", thermostat]
         self.gen_run(args + ["-n", "400"], one)
         self.gen_run(args + ["-n", "200"], two, output="chunk1.py")
         shutil.copy(os.path.join(two, "restart.traj"),
@@ -102,6 +104,14 @@ class RestartExactTests(RunTest):
         one, two, a, b = self.compare("langevin")
         np.testing.assert_allclose(b.positions, a.positions, rtol=0, atol=1e-10)
         np.testing.assert_allclose(b.get_momenta(), a.get_momenta(), rtol=0, atol=1e-10)
+
+    def test_nve_exact(self):
+        # Velocity Verlet carries nothing but positions and momenta.
+        one, two, a, b = self.compare(job="nve")
+        self.assertNotIn("rng_state", b.info)
+        np.testing.assert_allclose(b.positions, a.positions, rtol=0, atol=1e-10)
+        np.testing.assert_allclose(b.get_momenta(), a.get_momenta(), rtol=0, atol=1e-10)
+        self.check_writers(one, two)
 
     def test_nose_hoover_continues(self):
         # The chain's thermostat variables are not saved: the restart continues
@@ -275,14 +285,38 @@ PRINT ARG=d,opes.bias STRIDE=1 FILE=COLVAR FMT=%20.12f
 
 class BiasRestartTests(RunTest):
     """A biased run of 2 x 200 steps with a restart against 400 steps in one go:
-    step counters, number of hills or kernels, the bias at the joint."""
+    step counters, number and times of hills or kernels, the bias at the joint.
+
+    What a restart reproduces. PLUMED deposits a hill or kernel at the joint
+    step (step 200) at the end of the first run. The restart reads it back and
+    recomputes step 200 with a bias that already contains it, whereas the run
+    in one go computed step 200 before depositing it. So the duplicated COLVAR
+    row of the joint shows a higher bias on the restart, in both methods:
+    - METAD: the new hill is centred on the CV of that step, where its
+      gradient is zero, so the forces and the trajectory are unchanged; the
+      bias rises by exactly the hill's height (checked), and the runs agree
+      after the joint (1e-6 here; measured about 1e-11).
+    - OPES: the new kernel changes the normalised probability estimate, so
+      the bias gradient and the first force after the restart change. The
+      restart is consistent (same kernel count, kernel times and state time)
+      but not exact: on this test the CV differs by about 6e-6 A one step
+      after the joint, at most 3e-4 A over the next 200 steps, and the
+      kernels' logweight by up to 3e-3; the tolerances below are about ten
+      times these values. For sampling this is negligible.
+    Everything up to and including the joint step is compared exactly."""
 
     def colvar(self, path):
         from cli.runtime.plumed_tools import read_plumed_table
         fields, rows = read_plumed_table(path)
         return fields, np.array(rows, dtype=float)
 
-    def run_pair(self, plumed_text, bias_file):
+    def run_pair(self, plumed_text, bias_file, bias_col, first, cv, bias,
+                 kernels, bck_allowed=()):
+        """Run both and compare. first: atol of the CV one step after the
+        joint; cv, bias, kernels: atol after the joint for the CV and the
+        positions (A), the bias (eV) and the non-time columns of the hills or
+        kernels deposited after the joint. bck_allowed: PLUMED's own backup
+        files that may remain (OPES keeps bck.last.<state file>)."""
         self.write("plumed.dat", plumed_text)
         one, two = self.two_dirs("plumed.dat")
         args = BASE + ["--thermostat", "csvr", "--restart-interval", "200",
@@ -296,35 +330,42 @@ class BiasRestartTests(RunTest):
         self.assertIn("PLUMED: restart=True, first step 200, log plumed_from200.log",
                       out.stdout)
         self.assertTrue(os.path.exists(os.path.join(two, "plumed.log")))
-        self.assertEqual(glob.glob(os.path.join(two, "bck.*")), [])
+        for d in (one, two):     # no backup made by the tool; PLUMED's own only
+            names = {os.path.basename(f) for f in glob.glob(os.path.join(d, "bck.*"))}
+            self.assertLessEqual(names, set(bck_allowed), d)
 
-        # number of hills / kernels: deposits at 20, 40, ..., 400
+        # hills / kernels: deposits at steps 20, 40, ..., 400 (t = 40 ... 800 fs)
         from cli.runtime.plumed_tools import read_plumed_table
-        _, rows_one = read_plumed_table(os.path.join(one, bias_file))
+        fields, rows_one = read_plumed_table(os.path.join(one, bias_file))
         _, rows_two = read_plumed_table(os.path.join(two, bias_file))
         self.assertEqual((len(rows_one), len(rows_two)), (20, 20))
-        times = [float(r[0]) for r in rows_two]
-        self.assertEqual(times, [40.0 * k for k in range(1, 21)])
-        np.testing.assert_allclose(np.array(rows_two, float), np.array(rows_one, float),
-                                   rtol=0, atol=1e-6)
+        k1, k2 = np.array(rows_one, float), np.array(rows_two, float)
+        self.assertEqual(k2[:, 0].tolist(), [40.0 * k for k in range(1, 21)])
+        np.testing.assert_array_equal(k2[:, 0], k1[:, 0])
+        np.testing.assert_allclose(k2[:10], k1[:10], rtol=0, atol=1e-10)   # up to the joint
+        np.testing.assert_allclose(k2[10:, 1:], k1[10:, 1:], rtol=0, atol=kernels)
 
-        # COLVAR: the joint row (t = 400 fs) appears twice in the chunked run,
-        # with the same CV; the bias agrees from the step after the joint on.
-        fields, c1 = self.colvar(os.path.join(one, "COLVAR"))
+        # COLVAR: identical up to the joint; the joint row (t = 400 fs) appears
+        # twice in the chunked run, with the same CV and the bias before and
+        # after the deposition of that step (see the class docstring).
+        cfields, c1 = self.colvar(os.path.join(one, "COLVAR"))
         _, c2 = self.colvar(os.path.join(two, "COLVAR"))
-        self.assertEqual(len(c1), 401)
-        self.assertEqual(len(c2), 402)
+        self.assertEqual((len(c1), len(c2)), (401, 402))
         joint = np.where(np.isclose(c2[:, 0], 400.0))[0]
-        self.assertEqual(len(joint), 2)
-        self.assertAlmostEqual(c2[joint[0], 1], c2[joint[1], 1], places=10)
-        after = c2[joint[1] + 1:]
-        np.testing.assert_allclose(after[:, 0], c1[201:, 0])
-        np.testing.assert_allclose(after[:, 1:], c1[201:, 1:], rtol=0, atol=1e-6)
+        self.assertEqual(joint.tolist(), [200, 201])
+        np.testing.assert_allclose(c2[:201], c1[:201], rtol=0, atol=1e-10)
+        self.assertAlmostEqual(c2[201, 1], c2[200, 1], places=10)
+        after = c2[202:]
+        ib = cfields.index(bias_col)
+        np.testing.assert_array_equal(after[:, 0], c1[201:, 0])
+        self.assertLess(abs(after[0, 1] - c1[201, 1]), first)
+        np.testing.assert_allclose(after[:, 1], c1[201:, 1], rtol=0, atol=cv)
+        np.testing.assert_allclose(after[:, ib], c1[201:, ib], rtol=0, atol=bias)
 
         a = read_frames(os.path.join(one, "restart.traj"))[-1]
         b = read_frames(os.path.join(two, "restart.traj"))[-1]
-        self.assertEqual(b.info["step"], 400)
-        np.testing.assert_allclose(b.positions, a.positions, rtol=0, atol=1e-6)
+        self.assertEqual((a.info["step"], b.info["step"]), (400, 400))
+        np.testing.assert_allclose(b.positions, a.positions, rtol=0, atol=cv)
 
         # a restart from the frame at step 200 now finds bias data after it
         sizes = {f: os.path.getsize(os.path.join(two, f)) for f in os.listdir(two)}
@@ -336,16 +377,25 @@ class BiasRestartTests(RunTest):
         self.assertIn("Biased restart aborted", proc.stderr + proc.stdout)
         for name, size in sizes.items():
             self.assertEqual(os.path.getsize(os.path.join(two, name)), size, name)
-        return out
+        return out, fields, k2, c2[200, ib], c2[201, ib]
 
     @skip_unless(plumed_status)
     def test_metad_restart(self):
-        out = self.run_pair(METAD_INPUT, "HILLS")
+        out, fields, hills, bias_before, bias_after = self.run_pair(
+            METAD_INPUT, "HILLS", "mtd.bias",
+            first=1e-6, cv=1e-6, bias=1e-6, kernels=1e-6)
         self.assertIn("mtd: HILLS holds 10 hills", out.stdout)
+        # The bias at the joint rises by the hill of step 200 at its centre:
+        # HILLS stores the well-tempered height times biasf / (biasf - 1).
+        h, f = hills[9, fields.index("height")], hills[9, fields.index("biasf")]
+        self.assertAlmostEqual(bias_after - bias_before, h * (f - 1) / f, places=9)
 
     @skip_unless(opes_status)
     def test_opes_restart(self):
-        out = self.run_pair(OPES_INPUT, "KERNELS")
+        out, _, _, _, _ = self.run_pair(
+            OPES_INPUT, "KERNELS", "opes.bias",
+            first=1e-4, cv=3e-3, bias=3e-4, kernels=3e-2,
+            bck_allowed=("bck.last.STATE",))
         self.assertIn("state file STATE written at t=400", out.stdout)
 
     def test_edited_input_refused(self):
