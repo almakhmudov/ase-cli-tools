@@ -5,8 +5,9 @@
 #     conda activate ase-cli-tools
 #     pip install -e .
 #
-# Versions are pinned to a known-good, tested combination: fairchem-core 2.26.0
-# (UMA, with the "nitro" inference settings), torch 2.13, ASE 3.29, Python 3.11.
+# Versions are pinned: fairchem-core 2.26.0 (UMA, with the "nitro" inference
+# settings), torch 2.13 (as fairchem-core 2.26.0 requires), ASE 3.29, Python
+# 3.11. This combination has not yet been built and run with the tool on a GPU.
 #
 # NOTE on PyTorch / CUDA:
 #   The pip `torch==2.13.0` wheel below pulls the CUDA build on Linux, which is

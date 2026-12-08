@@ -50,11 +50,12 @@ pip install -e .            # installs the `ase-cli-tools` command
 
 Every calculator and the PLUMED biasing are **optional** backends: you only need
 them to **run** the generated script for that kind of job. Install just the ones
-you use (below), or, for a full tested environment with everything at once, use
-the bundled conda file:
+you use (below), or, for a pinned environment with the base tool and the UMA
+backend at once, use the bundled conda file (PLUMED is installed separately,
+see "PLUMED biasing"):
 
 ```bash
-conda env create -f environment.yml   # base tool + all backends + PLUMED
+conda env create -f environment.yml   # base tool + UMA backend (pinned)
 conda activate ase-cli-tools
 pip install -e .
 ```
@@ -62,8 +63,9 @@ pip install -e .
 ### UMA backend (optional)
 
 The UMA calculator (`--calculator uma`, the default) needs FairChem and PyTorch.
-The tested combination is fairchem-core 2.26.0 with torch 2.13 (fairchem-core
-2.26.0 requires Python 3.11 or later and ASE 3.26 or later):
+The pinned combination is fairchem-core 2.26.0 with torch 2.13, taken from
+fairchem-core 2.26.0's own requirements (Python 3.11 or later, torch 2.13, ASE
+3.26 or later); it has not yet been built and run with this tool on a GPU:
 
 ```bash
 pip install fairchem-core==2.26.0 torch==2.13.0
@@ -462,7 +464,14 @@ stops, without changing any file, on an error:
 
 PLUMED skips the bias update at the first step of each run, so the joint
 deposits no extra hill or kernel; the `COLVAR` line of the joint step appears
-once at the end of the first run and once at the start of the next.
+once at the end of the first run and once at the start of the next. On the
+restart, the bias of that step already contains the hill or kernel deposited
+at it. For `METAD` this raises only the bias value (a Gaussian has no gradient
+at its centre), and the trajectory continues exactly. **An OPES restart is
+consistent but not exact**: the new kernel changes OPES's normalised estimate
+and with it the force of the first step after the restart, so the runs drift
+apart slowly (in the tests about 1e-5 Å after one step, 3e-4 Å after 200 steps),
+while the kernels, their times and the state file are the same.
 
 **Frozen atoms and thermalized groups.** `--freeze 0-19` (or `--freeze-file
 f.txt`) holds atoms fixed with ASE `FixAtoms`; their momenta are zero and the
@@ -515,7 +524,11 @@ ase-cli-tools md run --job nvt --thermostat csvr --taut 100 -c uma.pt -r restart
 **Tests.** `python -m unittest discover -s tests -t . -v` from the repository
 root runs the unit tests and short MD runs with ASE's Lennard-Jones calculator
 (`--calculator lj`, no model file, no GPU); the PLUMED runs are skipped, with
-the reason printed, when PLUMED or its OPES module is missing.
+the reason printed, when PLUMED or its OPES module is missing (only an unknown
+`OPES_METAD_EXPLORE` action counts as missing; a probe line refused for another
+reason fails a test). To run the OPES tests with a PLUMED built from source,
+export `PLUMED_KERNEL=<prefix>/lib/libplumedKernel.so` (`.dylib` on macOS)
+before running them.
 
 Command layout:
 

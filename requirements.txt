@@ -1,8 +1,9 @@
 # pip requirements for ase-cli-tools.
 #
 # The base tool needs only typer, questionary and ASE (see pyproject.toml); the
-# pins below are the tested combination for running UMA jobs: fairchem-core
-# 2.26.0 (Python >=3.11), torch 2.13, ASE 3.29.
+# pins below are for running UMA jobs: fairchem-core 2.26.0 (Python >=3.11),
+# torch 2.13 (as fairchem-core 2.26.0 requires), ASE 3.29. Not yet built and run
+# with the tool on a GPU.
 #
 # For CPU-only PyTorch, install with:
 #   pip install torch==2.13.0 --index-url https://download.pytorch.org/whl/cpu
