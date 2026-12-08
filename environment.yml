@@ -19,7 +19,7 @@
 #   OPES_METAD_EXPLORE) is missing. Build PLUMED from source with
 #   --enable-modules=opes and install its Python interface with pip; see the
 #   README, section "PLUMED biasing". Metadynamics (METAD) alone works with the
-#   conda-forge build:  conda install -c conda-forge plumed=2.10.0 py-plumed=2.10.0
+#   conda-forge build:  conda install -c conda-forge plumed=2.10.0 py-plumed=2.9.2
 
 name: ase-cli-tools
 

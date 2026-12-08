@@ -141,8 +141,11 @@ Biased runs (`--plumed`) need the PLUMED library and its Python interface.
 For metadynamics (`METAD`) the conda-forge build is enough:
 
 ```bash
-conda install -c conda-forge plumed=2.10.0 py-plumed=2.10.0
+conda install -c conda-forge plumed=2.10.0 py-plumed=2.9.2
 ```
+
+(conda-forge has `py-plumed` up to 2.9.2; the interface loads whichever PLUMED library is
+installed, and this pair is the one the tests ran with.)
 
 The conda-forge builds (checked: 2.9.2 and 2.10.0) are configured without the
 optional modules, so **OPES** (`OPES_METAD`, `OPES_METAD_EXPLORE`) is missing

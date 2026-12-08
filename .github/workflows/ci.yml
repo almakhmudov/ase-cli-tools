@@ -143,7 +143,7 @@ jobs:
       - name: Install dependencies
         run: |
           conda install -y -c conda-forge "ase=3.29" "numpy<2.5" typer questionary \
-            "plumed=2.10.0" "py-plumed=2.10.0"
+            "plumed=2.10.0" "py-plumed=2.9.2"
           plumed info --version
           plumed config module opes || true
 
